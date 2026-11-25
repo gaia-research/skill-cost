@@ -46,6 +46,9 @@ except Exception:
 # =============================================================================
 
 PRICES_JSON = Path(__file__).with_name("prices.json")
+# First-party list prices missing from the LiteLLM catalog, with their source. Merged at load
+# time only for keys the catalog lacks, so a catalog entry always wins once it exists.
+PRICE_OVERRIDES_JSON = Path(__file__).with_name("price_overrides.json")
 LITELLM_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
     "model_prices_and_context_window.json"
@@ -77,6 +80,25 @@ OFFLINE_PRICES_MESSAGE = ("error: no usable bundled prices.json, and --offline n
 
 
 def load_prices(offline: bool = False, redact: bool = False) -> dict:
+    return _with_overrides(_load_catalog(offline, redact))
+
+
+def _with_overrides(data: dict) -> dict:
+    """Add first-party prices from price_overrides.json for keys the catalog lacks."""
+    try:
+        extra = json.loads(PRICE_OVERRIDES_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return data
+    if not isinstance(extra, dict):
+        return data
+    for key, entry in extra.items():
+        if key.startswith("_") or not isinstance(entry, dict) or key in data:
+            continue
+        data[key] = {k: entry.get(k) for k in ("input", "output", "cache_read", "cache_write", "cache_write_1h", "provider")}
+    return data
+
+
+def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
     """Load bundled prices.json. Silently refresh from LiteLLM if stale.
 
     Refresh is skipped when:
@@ -223,7 +245,21 @@ NORMALIZERS: list[Callable[[str], str]] = [
 # (`gemini-4-hydrogen-medium`). The effort is not a separate model in any price
 # catalog, so it is split off for pricing and kept in the display label
 # (`gemini-4-hydrogen [medium]`).
-AGY_EFFORTS = ("minimal", "low", "medium", "high")
+AGY_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+
+# Antigravity also appends a routing suffix that is not a separate price: Google's official
+# pricing page (aistudio.google.com/docs/pricing, checked 2026-11-26) lists one price per
+# Gemini 4 / 3.8 model with no prompt-length or "tiered" rates. Only the suffixes listed here
+# are dropped for pricing; any other unknown name stays unpriced.
+AGY_PRICE_SUFFIXES = ("-tiered",)
+
+# Bare model names (as pi records them, e.g. `gemini-4-hydrogen`) are tried under their
+# first-party provider key before the substring fallback, so a Gemini model is never priced
+# from a third-party reseller entry (e.g. a Databricks key whose cache rate is 20x Google's).
+FIRST_PARTY_PREFIXES = (("gemini-", "gemini/"), ("gpt-", "openai/"), ("o1", "openai/"),
+                        ("o3", "openai/"), ("o4", "openai/"), ("claude-", "anthropic/"),
+                        ("deepseek-", "deepseek/"), ("grok-", "xai/"), ("mistral-", "mistral/"))
+
 
 
 def split_effort(model: str) -> tuple[str, str | None]:
@@ -256,6 +292,10 @@ def price_for(model: str, prices: dict) -> dict | None:
     for c in candidates:
         if c in prices and c != "_meta":
             return prices[c]
+    # 1b. Exact match under the model's first-party provider prefix
+    fp = first_party_price(candidates, prices)
+    if fp is not None:
+        return fp
     # 2. Longest-substring fallback across the catalog
     best = None
     ml = model.lower()
@@ -268,6 +308,19 @@ def price_for(model: str, prices: dict) -> dict | None:
             if best is None or score > best[0]:
                 best = (score, p)
     return best[1] if best else None
+
+
+def first_party_price(candidates: list, prices: dict) -> dict | None:
+    """Exact catalog key `<first-party provider>/<name>` for a bare name, or None."""
+    for c in candidates:
+        if not isinstance(c, str) or "/" in c:
+            continue
+        for start, prefix in FIRST_PARTY_PREFIXES:
+            if c.startswith(start):
+                p = prices.get(prefix + c)
+                if isinstance(p, dict) and p.get("input") is not None:
+                    return p
+    return None
 
 
 def exact_price_for(model: str, prices: dict) -> dict | None:
@@ -294,7 +347,11 @@ def agy_price_for(base: str, prices: dict) -> dict | None:
     model can never borrow another model's rate; anything else is unpriced, not guessed."""
     if not base or base in ("<unknown>", "_meta"):
         return None
-    for key in (base, base.lower(), "gemini/" + base, "gemini/" + base.lower()):
+    names = [base]
+    for suffix in AGY_PRICE_SUFFIXES:
+        if base.lower().endswith(suffix) and len(base) > len(suffix):
+            names.append(base[: -len(suffix)])
+    for key in [k for n in names for k in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower())]:
         p = prices.get(key)
         if isinstance(p, dict) and p.get("input") is not None:
             return p

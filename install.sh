@@ -83,7 +83,7 @@ mkdir -p "$INSTALL_DIR"
 # ---------------------------------------------------------------------------
 # Fetch files
 # ---------------------------------------------------------------------------
-for f in cost.py SKILL.md prices.json; do
+for f in cost.py SKILL.md prices.json price_overrides.json; do
   info "Fetching ${f}..."
   curl -fsSL "${RAW}/${f}" -o "${INSTALL_DIR}/${f}"
 done

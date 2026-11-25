@@ -1856,19 +1856,19 @@ class AgyHarnessTests(unittest.TestCase):
         self.assertTrue(s["cost_complete"])
 
     def test_unpriced_models_are_unknown_not_free_and_never_borrow_a_rate(self) -> None:
-        # `fake-flash-tiered` contains the catalog key `fake-flash`: a substring match would
+        # `fake-flash-turbo` contains the catalog key `fake-flash`: a substring match would
         # price it at fake-flash's rate. It must stay unpriced.
         self._write(self.brain / self.CONV_A, [
-            self._step(1, model="fake-flash-tiered"),
+            self._step(1, model="fake-flash-turbo"),
             self._step(2, model=None),                      # no model recorded at all
             self._step(3, model="fake-model-high", inp=10, cache=0, out=1),
         ])
         data = self._json("--harness", "agy", "--all")
         s = data["sessions"][0]
-        self.assertEqual(sorted(s["unpriced_models"]), ["<unknown>", "fake-flash-tiered"])
-        self.assertIsNone(s["by_model"]["fake-flash-tiered"]["cost_usd"])
+        self.assertEqual(sorted(s["unpriced_models"]), ["<unknown>", "fake-flash-turbo"])
+        self.assertIsNone(s["by_model"]["fake-flash-turbo"]["cost_usd"])
         self.assertIsNone(s["by_model"]["<unknown>"]["cost_usd"])
-        self.assertFalse(s["by_model"]["fake-flash-tiered"]["priced"])
+        self.assertFalse(s["by_model"]["fake-flash-turbo"]["priced"])
         self.assertEqual(s["unpriced_tokens"], 2 * 1_110)
         self.assertFalse(s["cost_complete"])
         self.assertFalse(data["grand_total_cost_complete"])
@@ -1886,6 +1886,23 @@ class AgyHarnessTests(unittest.TestCase):
         self.assertEqual(sorted(s["by_model"]), ["fake-model [high]", "fake-model [low]"])
         self.assertAlmostEqual(s["by_model"]["fake-model [high]"]["cost_usd"], 20 * 2e-6)
         self.assertAlmostEqual(s["by_model"]["fake-model [low]"]["cost_usd"], 10 * 2e-6)
+
+    def test_tiered_routing_suffix_is_priced_at_the_base_model(self) -> None:
+        # Google publishes no "tiered" rate: `-tiered` is dropped for pricing only (the label keeps it).
+        self._write(self.brain / self.CONV_A, [self._step(1, model="fake-flash-tiered-high", inp=10, cache=0, out=1)])
+        s = self._json("--harness", "agy", "--all")["sessions"][0]
+        m = s["by_model"]["fake-flash-tiered [high]"]
+        self.assertTrue(m["priced"])
+        self.assertAlmostEqual(m["cost_usd"], 10 * 9e-6 + 1 * 9e-5)
+        self.assertEqual(s["unpriced_models"], [])
+
+    def test_xhigh_is_an_effort_suffix(self) -> None:
+        self.assertEqual(cost.split_effort("gemini-4-hydrogen-xhigh"), ("gemini-4-hydrogen", "xhigh"))
+        self.assertEqual(cost.effort_label("gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen [xhigh]")
+        self.assertEqual(cost.split_effort("gemini-4-hydrogen-high"), ("gemini-4-hydrogen", "high"))
+        prices = {"gemini/gemini-4-hydrogen": {"input": 1.5e-6, "output": 7.5e-6, "cache_read": 7.5e-8}}
+        self.assertIs(cost.agy_price_for("gemini-4-hydrogen", prices), prices["gemini/gemini-4-hydrogen"])
+        self.assertIsNone(cost.agy_price_for("gemini-4-hydrogen-turbo", prices))
 
     def test_agy_lookup_is_literal_keys_only(self) -> None:
         prices = {"fake": {"input": 1e-6, "output": 1e-6}, "gemini/other": {"input": 2e-6}}
@@ -2181,3 +2198,43 @@ class ClaudeCodeUsageTests(unittest.TestCase):
         b = cost.Bucket(input=10, cache_read=100, cache_write=5, cache_write_1h=7)
         self.assertEqual(b.prompt_tokens(), 10 + 100 + 5 + 7)
         self.assertEqual(b.total_tokens(), 10 + 100 + 5 + 7)
+
+
+class FirstPartyPricingTests(unittest.TestCase):
+    """A bare model name (as pi records it) is priced from its first-party provider key, never
+    from a third-party reseller entry found by the substring fallback."""
+
+    PRICES = {
+        "databricks/databricks-gemini-4-hydrogen": {"input": 1.5e-6, "output": 7.5e-6, "cache_read": 1.5e-6},
+        "gemini/gemini-4-hydrogen": {"input": 1.5e-6, "output": 7.5e-6, "cache_read": 7.5e-8},
+        "vertex_ai/gemini-4-argon": {"input": 9e-6, "output": 9e-5},
+        "gemini/gemini-4-argon": {"input": 2e-6, "output": 1e-5, "cache_read": 1e-7},
+        "only-reseller/some-model-x": {"input": 5e-6, "output": 5e-6},
+    }
+
+    def test_bare_gemini_names_use_the_gemini_provider_key(self) -> None:
+        self.assertIs(cost.price_for("gemini-4-hydrogen", self.PRICES), self.PRICES["gemini/gemini-4-hydrogen"])
+        self.assertIs(cost.price_for("gemini-4-argon", self.PRICES), self.PRICES["gemini/gemini-4-argon"])
+
+    def test_substring_fallback_still_applies_without_a_first_party_key(self) -> None:
+        self.assertIs(cost.price_for("some-model-x", self.PRICES), self.PRICES["only-reseller/some-model-x"])
+
+    def test_overrides_fill_missing_keys_only(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ov = Path(d) / "price_overrides.json"
+            ov.write_text(json.dumps({
+                "_meta": {"x": 1},
+                "gemini/new-model": {"input": 3e-6, "output": 1.5e-5, "cache_read": 1.5e-7, "source": "u"},
+                "gemini/gemini-4-hydrogen": {"input": 9.0, "output": 9.0},
+            }), encoding="utf-8")
+            with mock.patch.object(cost, "PRICE_OVERRIDES_JSON", ov):
+                merged = cost._with_overrides(dict(self.PRICES))
+        self.assertEqual(merged["gemini/new-model"]["input"], 3e-6)
+        self.assertNotIn("source", merged["gemini/new-model"])
+        self.assertEqual(merged["gemini/gemini-4-hydrogen"]["input"], 1.5e-6)   # catalog wins
+        self.assertNotIn("_meta", {k for k in merged if k == "_meta" and k not in self.PRICES})
+
+    def test_bundled_overrides_price_neon_from_googles_list(self) -> None:
+        merged = cost._with_overrides({})
+        neon = merged["gemini/gemini-4-neon"]
+        self.assertEqual((neon["input"], neon["output"], neon["cache_read"]), (3e-06, 1.5e-05, 1.5e-07))

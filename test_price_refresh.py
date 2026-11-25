@@ -30,6 +30,10 @@ class PriceRefreshTests(unittest.TestCase):
         patcher = mock.patch.object(cost, "PRICES_JSON", self.path)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # These tests are about the catalog cache only; keep the bundled overrides out.
+        ov = mock.patch.object(cost, "PRICE_OVERRIDES_JSON", Path(self.tmp.name) / "no_overrides.json")
+        ov.start()
+        self.addCleanup(ov.stop)
 
     def response(self, payload):
         response = mock.MagicMock()

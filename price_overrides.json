@@ -1,0 +1,16 @@
+{
+  "_meta": {
+    "purpose": "First-party list prices that the LiteLLM catalog lacks. Merged at load time only for keys missing from prices.json; a catalog entry always takes precedence once it exists.",
+    "units": "USD per token"
+  },
+  "gemini/gemini-4-neon": {
+    "input": 3e-06,
+    "output": 1.5e-05,
+    "cache_read": 1.5e-07,
+    "cache_write": null,
+    "cache_write_1h": null,
+    "provider": "gemini",
+    "source": "https://aistudio.google.com/docs/pricing (Gemini 4 Neon, Standard paid tier: input $3.00, output $15.00 incl. thinking, context caching $0.15 per 1M tokens; implicit caching only)",
+    "checked": "2026-11-26"
+  }
+}

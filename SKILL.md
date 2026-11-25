@@ -109,6 +109,13 @@ input_tokens       * input_price
 Rates come from LiteLLM's catalog per token; fallbacks match Anthropic's
 public rate card for ephemeral-5m cache.
 
+### First-party prices and overrides
+
+- **First-party keys.** A bare model name, as pi records it (`gemini-4-hydrogen`), is tried under its first-party provider key (`gemini/gemini-4-hydrogen`) before the substring fallback. A model is therefore never priced from a reseller entry: a Databricks key for Hydrogen charges 20x Google's cache-read rate.
+- **Antigravity suffixes.** `-xhigh` is an effort suffix, like `-high`. The routing suffix `-tiered` is dropped for pricing only, because Google publishes no tiered rate for these models. Any other unknown name stays unpriced.
+- **`price_overrides.json`.** It carries first-party list prices the LiteLLM catalog lacks, currently `gemini/gemini-4-neon` from Google's pricing page, each with its source and the date it was checked. It fills only missing keys; a catalog entry always wins.
+- **Prices are today's, not the run's.** A refresh reprices past runs at current rates. For example, Gemini 4 Argon doubles on 2026-12-01 and Gemini 3.8 Flash on 2027-01-01. To reproduce a published figure, keep a copy of the `prices.json` it was computed with and run with `--offline`.
+
 ### Cache hits
 
 A long agent session is overwhelmingly cache reads, and a cache read is billed at a
