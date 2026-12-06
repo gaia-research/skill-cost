@@ -74,7 +74,7 @@ As a slash-command inside an agent conversation (once installed as a skill):
 | `/cost --all --list` | Every session on the machine, one line each. Sorted by recency. |
 | `/cost --all --list --today` | Today, one line each. Fits on a terminal. |
 | `/cost --json` | Machine-readable. Pipe to `jq` for scripting or dashboards. |
-| `/cost --refresh-prices` | Force-fetch the latest rate card from LiteLLM right now. Bypasses the 7-day cache. |
+| `/cost --refresh-prices` | Force-fetch the latest rate card from LiteLLM right now. Bypasses the 7-day cache. Guarded; add `--accept-price-changes` only to accept a real >10x upstream move. |
 | `/cost --offline` | Skip network entirely. Use the bundled `prices.json` as-is; exits 1 if it is missing or unusable, and never fetches. |
 | `/cost --run-report --markdown` | One Claude Code session and its subagents, by role (lead, builder, verifier), with a paste-ready table. Add `--role-map FILE` to name builders and verifiers. See [SKILL.md](./SKILL.md#run-report---run-report-one-session-attributed-by-role). |
 
@@ -101,11 +101,14 @@ Refreshes reject empty catalogs and invalid token rates, then stage the new JSON
 beside the cache and atomically replace it. A failed fetch or write leaves the old
 price sheet intact; automatic refresh falls back to that cached copy.
 
-The daily repo refresh (`cost.py --refresh-prices`) is additionally guarded: it is
-rejected (exit 1, nothing written) if any model's input/output rate moves more than
-10x or a canary model family loses its rates. Known limit: a legitimate upstream
-correction larger than 10x is rejected too and needs a human; a guarded operator
-override is planned in a separate follow-up PR. The bot never bypasses the guard.
+Every refresh, including the silent 7-day one on your machine, is additionally guarded:
+it is rejected (nothing written) if any model's input/output rate moves more than 10x or a
+canary model family loses its rates. `cost.py --refresh-prices` exits 1 on rejection; the
+silent refresh instead keeps your last usable `prices.json` and prints one stderr line
+saying prices were not refreshed, why, and how old the catalog in use is. A real upstream
+correction larger than 10x is accepted only by a person running
+`cost.py --refresh-prices --accept-price-changes`; the silent refresh and the daily bot
+never pass it, and a test pins that the workflow does not.
 
 No cron on your machine. No background daemon. No `pip install --upgrade`. Set `SKILL_COST_NO_AUTO_REFRESH=1` if you want to freeze the price sheet.
 

@@ -131,6 +131,12 @@ def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
     A network failure during auto-refresh is non-fatal: we keep using the
     cached file.
 
+    The silent refresh runs the same guard as `--refresh-prices` (check_refresh_delta)
+    and never honours --accept-price-changes. A rejected refresh is never written: the
+    last usable prices.json stays in use, one stderr line says the prices were not
+    refreshed, why, and how old the catalog in use is, and the returned catalog carries
+    the same facts under `_refreshRejected` (surfaced in --json output).
+
     offline=True never fetches. A missing, unparsable or non-object prices.json then
     raises PricesUnavailable.
 
@@ -138,11 +144,14 @@ def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
     never the absolute path of prices.json, because a run report's stderr is pasted.
     """
     stale = _prices_age_days() > _max_age_days()
+    rejected = None
     if (stale
         and not offline
         and os.environ.get("SKILL_COST_NO_AUTO_REFRESH") not in ("1", "true", "yes")):
         try:
-            return refresh_prices(write=True, quiet=True)
+            return refresh_prices(write=True, quiet=True, guard=True, require_baseline=True)
+        except PriceRefreshRejected as e:
+            rejected = e
         except Exception as e:
             detail = _error_text(e) if redact else e
             print(f"warning: auto-refresh of prices.json failed ({detail}); "
@@ -159,6 +168,8 @@ def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
                 print(f"warning: could not parse {PRICES_JSON}: {e}", file=sys.stderr)
         else:
             if isinstance(data, dict):
+                if rejected is not None:
+                    data["_refreshRejected"] = _report_rejected_refresh(rejected, data)
                 return data
             if redact:
                 print("warning: the bundled prices.json is not a JSON object", file=sys.stderr)
@@ -166,8 +177,42 @@ def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
                 print(f"warning: {PRICES_JSON} is not a JSON object", file=sys.stderr)
     if offline:
         raise PricesUnavailable("bundled prices.json is missing or unusable")
-    # No cache, no network -> last-resort fetch (will raise on failure)
-    return refresh_prices(write=False)
+    # No usable cache, no write: last-resort fetch, canary-checked, held in memory only.
+    data = refresh_prices(write=False, guard=True)
+    if rejected is not None:
+        print(f"warning: prices not refreshed on disk: {rejected.brief()}; "
+              f"using a freshly fetched catalog in memory only.", file=sys.stderr)
+        data["_refreshRejected"] = {"reason": rejected.brief(), "catalogFetchedAt": None,
+                                    "catalogAgeDays": None}
+    return data
+
+
+def _catalog_age_days(data: dict):
+    """Days since `data["_meta"]["fetched_at"]`, or None when absent or unparsable."""
+    meta = data.get("_meta")
+    fetched = meta.get("fetched_at") if isinstance(meta, dict) else None
+    try:
+        when = datetime.strptime(fetched, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400.0)
+
+
+def _report_rejected_refresh(rejected: "PriceRefreshRejected", data: dict) -> dict:
+    """Print the one-line notice for a rejected runtime refresh; return its JSON facts."""
+    meta = data.get("_meta")
+    fetched = meta.get("fetched_at") if isinstance(meta, dict) else None
+    age = _catalog_age_days(data)
+    age_text = f"{age:.1f} days old" if age is not None else "age unknown"
+    print(f"warning: prices not refreshed: {rejected.brief()}; keeping the last usable "
+          f"catalog (fetched {fetched or 'unknown'}, {age_text}). "
+          f"Review, then run `cost.py --refresh-prices --accept-price-changes` if the "
+          f"change is real.", file=sys.stderr)
+    return {
+        "reason": rejected.brief(),
+        "catalogFetchedAt": fetched,
+        "catalogAgeDays": round(age, 1) if age is not None else None,
+    }
 
 
 # Refresh guard: one family per first-party vendor. A refresh is rejected unless at
@@ -181,19 +226,46 @@ CANARY_FAMILIES = (
 MAX_RATE_SHIFT = 10.0  # reject a >10x move of a model's input or output rate in one refresh
 
 
+REFRESH_OVERRIDE_HINT = ("hint: if the price change is real, re-run by hand with "
+                         "`cost.py --refresh-prices --accept-price-changes` "
+                         "(waives only the >10x rate-shift check).")
+
+
 def _positive_rate(entry, field_name: str) -> bool:
     rate = entry.get(field_name) if isinstance(entry, dict) else None
     return type(rate) in (int, float) and rate > 0
 
 
-def check_refresh_delta(new: dict, old: dict) -> None:
-    """Raise ValueError if `new` (a pruned catalog) looks like a corrupt refresh of `old`.
+class PriceRefreshRejected(ValueError):
+    """A fetched catalog failed the refresh guard; prices.json was left unchanged."""
+
+    def __init__(self, problems: list):
+        self.problems = list(problems)
+        shown = "; ".join(self.problems[:5])
+        if len(self.problems) > 5:
+            shown += f"; ... {len(self.problems) - 5} more"
+        super().__init__(f"price refresh rejected, prices.json left unchanged: {shown}")
+
+    def brief(self) -> str:
+        """First problem plus a count, for the one-line runtime notice."""
+        extra = f" (+{len(self.problems) - 1} more)" if len(self.problems) > 1 else ""
+        return f"{self.problems[0]}{extra}"
+
+
+def check_refresh_delta(new: dict, old: dict, accept_changes: bool = False) -> list:
+    """Raise PriceRefreshRejected if `new` (a pruned catalog) looks like a corrupt refresh of `old`.
 
     Rejects (a) a canary family with no model carrying positive input and output rates,
-    and (b) any model present in both whose input or output rate moved by more than
-    MAX_RATE_SHIFT in either direction, or went from a positive rate to missing/zero.
-    Models only in one side are ignored (ordinary catalog growth/retirement)."""
+    (b) a model present in both whose input or output rate went from positive to
+    missing/zero, and (c) a model present in both whose input or output rate moved by more
+    than MAX_RATE_SHIFT in either direction. Models only in one side are ignored (ordinary
+    catalog growth/retirement).
+
+    accept_changes=True is the operator override for a legitimate large upstream move: it
+    waives only (c), returning the waived descriptions. (a) and (b) are structural and
+    stay rejected. Only an explicit human `--refresh-prices --accept-price-changes` sets it."""
     problems = []
+    shifts = []
     for family in CANARY_FAMILIES:
         if not any(_positive_rate(new.get(k), "input") and _positive_rate(new.get(k), "output")
                    for k in family):
@@ -210,18 +282,42 @@ def check_refresh_delta(new: dict, old: dict) -> None:
                 continue
             ratio = now[field_name] / was[field_name]
             if ratio > MAX_RATE_SHIFT or ratio < 1 / MAX_RATE_SHIFT:
-                problems.append(f"{name}.{field_name}: {was[field_name]} -> {now[field_name]} "
-                                f"({ratio:.3g}x)")
+                shifts.append(f"{name}.{field_name}: {was[field_name]} -> {now[field_name]} "
+                              f"({ratio:.3g}x)")
+    if not accept_changes:
+        problems.extend(shifts)
+        shifts = []
     if problems:
-        shown = "; ".join(problems[:5]) + (f"; ... {len(problems) - 5} more" if len(problems) > 5 else "")
-        raise ValueError(f"price refresh rejected, prices.json left unchanged: {shown}")
+        raise PriceRefreshRejected(problems)
+    return shifts
 
 
-def refresh_prices(write: bool = True, quiet: bool = False, guard: bool = False) -> dict:
+def _read_previous_catalog():
+    """(catalog, state) for prices.json: state is "ok", "missing" or "unreadable"."""
+    try:
+        raw = PRICES_JSON.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, "missing"
+    except OSError:
+        return {}, "unreadable"
+    try:
+        previous = json.loads(raw)
+    except ValueError:
+        return {}, "unreadable"
+    return (previous, "ok") if isinstance(previous, dict) else ({}, "unreadable")
+
+
+def refresh_prices(write: bool = True, quiet: bool = False, guard: bool = False,
+                   accept_changes: bool = False, require_baseline: bool = False) -> dict:
     """Fetch the latest LiteLLM catalog and (optionally) write prices.json.
 
     With guard=True the result is first checked against the existing prices.json by
-    check_refresh_delta, and rejected (nothing written) if it looks corrupt."""
+    check_refresh_delta, and rejected (nothing written) if it looks corrupt.
+    accept_changes (guard only) waives the >10x rate-shift check for a legitimate upstream
+    move; callers pass it solely for an explicit human --refresh-prices.
+    require_baseline (guard only) rejects the refresh when prices.json exists but cannot be
+    read, so a silent runtime refresh never replaces a catalog it cannot compare against.
+    An explicit refresh instead proceeds on the canary check alone and says so."""
     if not quiet:
         print(f"fetching prices from {LITELLM_URL} ...", file=sys.stderr)
     req = urllib.request.Request(LITELLM_URL, headers={"User-Agent": "skill-cost"})
@@ -265,11 +361,19 @@ def refresh_prices(write: bool = True, quiet: bool = False, guard: bool = False)
                 "Consumed by skill-cost (https://github.com/gaia-research/skill-cost).",
     }
     if guard:
-        try:
-            previous = json.loads(PRICES_JSON.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            previous = {}
-        check_refresh_delta(pruned, previous if isinstance(previous, dict) else {})
+        previous, state = _read_previous_catalog()
+        if state == "unreadable":
+            if require_baseline:
+                raise PriceRefreshRejected(
+                    ["prices.json exists but is unreadable, so the new catalog cannot be "
+                     "compared with it"])
+            print("warning: prices.json is unreadable; only the canary check was applied "
+                  "to the new catalog", file=sys.stderr)
+        waived = check_refresh_delta(pruned, previous, accept_changes=accept_changes)
+        if waived:
+            print(f"warning: --accept-price-changes accepted {len(waived)} rate change(s) "
+                  f"over {MAX_RATE_SHIFT:g}x: {'; '.join(waived[:5])}"
+                  f"{'; ...' if len(waived) > 5 else ''}", file=sys.stderr)
     if write:
         # Stage beside the cache so replacement is atomic on the same filesystem.
         # A failed download, serialization, write, or replace leaves the old cache.
@@ -2103,6 +2207,7 @@ def build_run_report(main: LogRead, subs: list[LogRead], meta_only: list[str],
             "fetchedAt": meta.get("fetched_at"),
             "modelCount": meta.get("model_count"),
             "overrides": prices.get("_overrides"),
+            "refreshRejected": prices.get("_refreshRejected"),
         },
         "warnings": warnings,
     }
@@ -2337,11 +2442,16 @@ def run_report_entry(args: argparse.Namespace) -> int:
     exception is reported as one line that names its class only, never its message."""
     try:
         if args.refresh_prices:
-            refresh_prices(write=True, quiet=True)
+            refresh_prices(write=True, quiet=True, guard=True,
+                           accept_changes=args.accept_price_changes)
             print("prices.json refreshed", file=sys.stderr)
             return 0
         prices = load_prices(offline=args.offline, redact=True)
         return run_report_cmd(args, prices)
+    except PriceRefreshRejected as e:
+        print(f"error: {e}", file=sys.stderr)
+        print(REFRESH_OVERRIDE_HINT, file=sys.stderr)
+        return 1
     except PricesUnavailable:
         print(OFFLINE_PRICES_MESSAGE, file=sys.stderr)
         return 1
@@ -2377,6 +2487,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--refresh-prices", action="store_true",
                     help="force-fetch the latest prices from LiteLLM and update prices.json")
+    ap.add_argument("--accept-price-changes", action="store_true",
+                    help="with --refresh-prices only: accept a >10x per-model rate move the "
+                         "refresh guard would reject. Operator override for a real upstream "
+                         "change; never used by the silent auto-refresh or the scheduled bot")
     ap.add_argument("--offline", action="store_true",
                     help="skip any network access; use bundled prices.json as-is")
     ap.add_argument("--run-report", action="store_true",
@@ -2398,6 +2512,11 @@ def main(argv: list[str]) -> int:
     if args.offline and args.refresh_prices:
         print("error: --offline and --refresh-prices are contradictory: --offline never "
               "touches the network", file=sys.stderr)
+        return 2
+
+    if args.accept_price_changes and not args.refresh_prices:
+        print("error: --accept-price-changes is only valid with --refresh-prices",
+              file=sys.stderr)
         return 2
 
     run_only = [flag for flag, given in (
@@ -2444,9 +2563,11 @@ def main(argv: list[str]) -> int:
 
     if args.refresh_prices:
         try:
-            refresh_prices(write=True, guard=True)
+            refresh_prices(write=True, guard=True, accept_changes=args.accept_price_changes)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
+            if isinstance(e, PriceRefreshRejected):
+                print(REFRESH_OVERRIDE_HINT, file=sys.stderr)
             return 1
         return 0
 
@@ -2576,6 +2697,7 @@ def main(argv: list[str]) -> int:
                 "source_license": meta.get("source_license", "MIT"),
                 "fetched_at":   meta.get("fetched_at"),
                 "overrides":    prices.get("_overrides"),
+                "refresh_rejected": prices.get("_refreshRejected"),
             },
             "powered_by": "gaia",
             "attribution": "Prices from BerriAI/litellm (MIT). "
