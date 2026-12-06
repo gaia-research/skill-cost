@@ -86,15 +86,23 @@ def load_prices(offline: bool = False, redact: bool = False) -> dict:
 def _with_overrides(data: dict) -> dict:
     """Add first-party prices from price_overrides.json for keys the catalog lacks."""
     try:
-        extra = json.loads(PRICE_OVERRIDES_JSON.read_text(encoding="utf-8"))
+        raw = PRICE_OVERRIDES_JSON.read_bytes()
+        extra = json.loads(raw.decode("utf-8"))
     except Exception:
         return data
     if not isinstance(extra, dict):
         return data
+    applied: list[str] = []
     for key, entry in extra.items():
         if key.startswith("_") or not isinstance(entry, dict) or key in data:
             continue
         data[key] = {k: entry.get(k) for k in ("input", "output", "cache_read", "cache_write", "cache_write_1h", "provider")}
+        applied.append(key)
+    data["_overrides"] = {
+        "file": PRICE_OVERRIDES_JSON.name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "appliedKeys": sorted(applied),
+    }
     return data
 
 
@@ -249,9 +257,9 @@ AGY_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 # Antigravity also appends a routing suffix that is not a separate price: Google's official
 # pricing page (aistudio.google.com/docs/pricing, checked 2026-11-26) lists one price per
-# Gemini 4 / 3.8 model with no prompt-length or "tiered" rates. Only the suffixes listed here
-# are dropped for pricing; any other unknown name stays unpriced.
-AGY_PRICE_SUFFIXES = ("-tiered",)
+# Gemini 4 / 3.8 model with no prompt-length or "tiered" rates. Suffix stripping is scoped
+# strictly to verified Gemini prefixes; any other unknown or non-Gemini name stays unpriced.
+AGY_PRICE_SUFFIXES = (("-tiered", ("gemini-",)),)
 
 # Bare model names (as pi records them, e.g. `gemini-4-hydrogen`) are tried under their
 # first-party provider key before the substring fallback, so a Gemini model is never priced
@@ -290,7 +298,7 @@ def price_for(model: str, prices: dict) -> dict | None:
             pass
     # 1. Exact match on any candidate
     for c in candidates:
-        if c in prices and c != "_meta":
+        if not c.startswith("_") and c in prices:
             return prices[c]
     # 1b. Exact match under the model's first-party provider prefix
     fp = first_party_price(candidates, prices)
@@ -300,7 +308,7 @@ def price_for(model: str, prices: dict) -> dict | None:
     best = None
     ml = model.lower()
     for key, p in prices.items():
-        if key == "_meta":
+        if key.startswith("_") or not isinstance(p, dict):
             continue
         kl = key.lower()
         if kl in ml or ml in kl:
@@ -326,7 +334,7 @@ def first_party_price(candidates: list, prices: dict) -> dict | None:
 def exact_price_for(model: str, prices: dict) -> dict | None:
     """Exact-key lookup only (after name normalization), with no substring fallback.
     Run reports use this so a model is never priced with a different model's rate."""
-    if not model or model == "_meta":
+    if not model or model.startswith("_"):
         return None
     candidates = [model, model.lower()]
     for fn in NORMALIZERS:
@@ -335,7 +343,7 @@ def exact_price_for(model: str, prices: dict) -> dict | None:
         except Exception:
             pass
     for c in candidates:
-        if c != "_meta" and isinstance(prices.get(c), dict):
+        if not c.startswith("_") and isinstance(prices.get(c), dict):
             return prices[c]
     return None
 
@@ -345,13 +353,16 @@ def agy_price_for(base: str, prices: dict) -> dict | None:
     the name as a literal catalog key, or the same name under Google's `gemini/` provider
     prefix, and nothing else. No shared name normalizers and no substring matching, so a
     model can never borrow another model's rate; anything else is unpriced, not guessed."""
-    if not base or base in ("<unknown>", "_meta"):
+    if not base or base == "<unknown>" or base.startswith("_"):
         return None
     names = [base]
-    for suffix in AGY_PRICE_SUFFIXES:
-        if base.lower().endswith(suffix) and len(base) > len(suffix):
+    base_l = base.lower()
+    for suffix, prefixes in AGY_PRICE_SUFFIXES:
+        if base_l.endswith(suffix) and len(base) > len(suffix) and base_l.startswith(prefixes):
             names.append(base[: -len(suffix)])
     for key in [k for n in names for k in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower())]:
+        if key.startswith("_"):
+            continue
         p = prices.get(key)
         if isinstance(p, dict) and p.get("input") is not None:
             return p
@@ -2011,6 +2022,7 @@ def build_run_report(main: LogRead, subs: list[LogRead], meta_only: list[str],
             "sourceUrl": meta.get("source_url", LITELLM_URL),
             "fetchedAt": meta.get("fetched_at"),
             "modelCount": meta.get("model_count"),
+            "overrides": prices.get("_overrides"),
         },
         "warnings": warnings,
     }
@@ -2130,8 +2142,14 @@ def render_run_markdown(rep: dict) -> str:
     out.append(f"> {rep['disclaimer']}")
     out.append("")
     p = rep["prices"]
+    ov = p.get("overrides")
+    if ov:
+        keys = ", ".join(txt(k) for k in ov.get("appliedKeys", [])) or "none"
+        ov_note = f", {txt(ov['file'])} sha256 `{txt(ov['sha256'])}` (applied: {keys})"
+    else:
+        ov_note = ""
     out.append(f"Prices: {p['modelCount']} models from {p['source']} (fetched {p['fetchedAt']}), "
-               f"prices.json sha256 `{p['sha256'][:12]}`. skill-cost {rep['tool']['version']}, "
+               f"prices.json sha256 `{p['sha256'][:12]}`{ov_note}. skill-cost {rep['tool']['version']}, "
                f"generated {rep['generatedAt']}.")
     return "\n".join(out) + "\n"
 
@@ -2473,6 +2491,7 @@ def main(argv: list[str]) -> int:
                 "source_url":   meta.get("source_url", LITELLM_URL),
                 "source_license": meta.get("source_license", "MIT"),
                 "fetched_at":   meta.get("fetched_at"),
+                "overrides":    prices.get("_overrides"),
             },
             "powered_by": "gaia",
             "attribution": "Prices from BerriAI/litellm (MIT). "
