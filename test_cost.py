@@ -2243,6 +2243,12 @@ class FirstPartyPricingTests(unittest.TestCase):
         usd, reason, _gaps = cost._run_usd(cost.Bucket(input=1_000_000, output=1_000_000), "gemini-4-neon", merged)
         self.assertEqual(reason, "")
         self.assertAlmostEqual(usd, 18.0)
+        # Missing explicit provider-qualified reseller key must NOT fall back to first-party rate.
+        prices_fp_only = {"gemini/gemini-4-argon": {"input": 2e-6, "output": 1e-5}}
+        self.assertIsNone(cost.exact_price_for("vertex_ai/gemini-4-argon", prices_fp_only))
+        usd_v, reason_v, _ = cost._run_usd(cost.Bucket(input=1_000_000, output=1_000_000), "vertex_ai/gemini-4-argon", prices_fp_only)
+        self.assertIsNone(usd_v)
+        self.assertEqual(reason_v, "no-catalog-entry")
 
     def test_invalid_override_rates_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -2251,13 +2257,14 @@ class FirstPartyPricingTests(unittest.TestCase):
                 "gemini/neg": {"input": -1e-6, "output": 1e-6},
                 "gemini/bool": {"input": True, "output": 1e-6},
                 "gemini/str": {"input": "1e-6", "output": 1e-6},
+                "gemini/huge": {"input": 10 ** 400, "output": 1e-6},
                 "gemini/empty": {"provider": "google"},
                 "gemini/good": {"input": 1e-6, "output": 2e-6},
             }), encoding="utf-8")
             with mock.patch.object(cost, "PRICE_OVERRIDES_JSON", ov):
                 merged = cost._with_overrides({})
         self.assertEqual(merged["_overrides"]["appliedKeys"], ["gemini/good"])
-        for bad in ("gemini/neg", "gemini/bool", "gemini/str", "gemini/empty"):
+        for bad in ("gemini/neg", "gemini/bool", "gemini/str", "gemini/huge", "gemini/empty"):
             self.assertNotIn(bad, merged)
 
     def test_overrides_fill_missing_keys_only(self) -> None:

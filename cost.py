@@ -87,10 +87,12 @@ def _valid_token_rates(entry: dict) -> bool:
     """True when all present rate fields are finite, non-negative ints/floats."""
     for field_name in ("input", "output", "cache_read", "cache_write", "cache_write_1h"):
         rate = entry.get(field_name)
-        if rate is not None and (
-            type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0
-        ):
-            return False
+        if rate is not None:
+            try:
+                if type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0:
+                    return False
+            except OverflowError:
+                return False
     return True
 
 
@@ -309,14 +311,15 @@ def price_for(model: str, prices: dict) -> dict | None:
     for c in candidates:
         if not c.startswith("_") and c in prices:
             return prices[c]
-    # 1b. Exact match under the model's first-party provider prefix. When a
-    # first-party key exists (even with a null input rate), stop here rather than
-    # falling back to a third-party reseller substring match.
-    fp = first_party_price(candidates, prices)
-    if fp is not None:
-        return fp
-    if _first_party_entry(candidates, prices) is not None:
-        return None
+    # 1b. Exact match under the model's first-party provider prefix for originally bare
+    # model names. When a first-party key exists (even with a null input rate), stop here
+    # rather than falling back to a third-party reseller substring match.
+    if "/" not in model:
+        fp = first_party_price(candidates, prices)
+        if fp is not None:
+            return fp
+        if _first_party_entry(candidates, prices) is not None:
+            return None
     # 2. Longest-substring fallback across the catalog
     best = None
     ml = model.lower()
@@ -363,7 +366,9 @@ def exact_price_for(model: str, prices: dict) -> dict | None:
     for c in candidates:
         if not c.startswith("_") and isinstance(prices.get(c), dict):
             return prices[c]
-    return first_party_price(candidates, prices)
+    if "/" not in model:
+        return first_party_price(candidates, prices)
+    return None
 
 
 def agy_price_for(base: str, prices: dict) -> dict | None:
