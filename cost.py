@@ -83,6 +83,17 @@ def load_prices(offline: bool = False, redact: bool = False) -> dict:
     return _with_overrides(_load_catalog(offline, redact))
 
 
+def _valid_token_rates(entry: dict) -> bool:
+    """True when all present rate fields are finite, non-negative ints/floats."""
+    for field_name in ("input", "output", "cache_read", "cache_write", "cache_write_1h"):
+        rate = entry.get(field_name)
+        if rate is not None and (
+            type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0
+        ):
+            return False
+    return True
+
+
 def _with_overrides(data: dict) -> dict:
     """Add first-party prices from price_overrides.json for keys the catalog lacks."""
     try:
@@ -95,6 +106,8 @@ def _with_overrides(data: dict) -> dict:
     applied: list[str] = []
     for key, entry in extra.items():
         if key.startswith("_") or not isinstance(entry, dict) or key in data:
+            continue
+        if (entry.get("input") is None and entry.get("output") is None) or not _valid_token_rates(entry):
             continue
         data[key] = {k: entry.get(k) for k in ("input", "output", "cache_read", "cache_write", "cache_write_1h", "provider")}
         applied.append(key)
@@ -184,12 +197,8 @@ def refresh_prices(write: bool = True, quiet: bool = False) -> dict:
             "cache_write_1h": m.get("cache_creation_input_token_cost_above_1hr"),
             "provider":   m.get("litellm_provider"),
         }
-        for field_name in ("input", "output", "cache_read", "cache_write", "cache_write_1h"):
-            rate = pruned[name][field_name]
-            if rate is not None and (
-                type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0
-            ):
-                raise ValueError("price catalog contains an invalid token rate")
+        if not _valid_token_rates(pruned[name]):
+            raise ValueError("price catalog contains an invalid token rate")
     if not pruned:
         raise ValueError("price catalog contains no priced models")
     # Embed source attribution so the data always travels with its provenance.
@@ -354,7 +363,7 @@ def exact_price_for(model: str, prices: dict) -> dict | None:
     for c in candidates:
         if not c.startswith("_") and isinstance(prices.get(c), dict):
             return prices[c]
-    return None
+    return first_party_price(candidates, prices)
 
 
 def agy_price_for(base: str, prices: dict) -> dict | None:

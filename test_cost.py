@@ -2233,6 +2233,33 @@ class FirstPartyPricingTests(unittest.TestCase):
         }
         self.assertIsNone(cost.price_for("gemini-4-hydrogen", prices))
 
+    def test_explicit_exact_key_beats_first_party_and_exact_lookup_finds_first_party(self) -> None:
+        self.assertIs(
+            cost.price_for("databricks/databricks-gemini-4-hydrogen", self.PRICES),
+            self.PRICES["databricks/databricks-gemini-4-hydrogen"],
+        )
+        merged = cost._with_overrides({})
+        self.assertIs(cost.exact_price_for("gemini-4-neon", merged), merged["gemini/gemini-4-neon"])
+        usd, reason, _gaps = cost._run_usd(cost.Bucket(input=1_000_000, output=1_000_000), "gemini-4-neon", merged)
+        self.assertEqual(reason, "")
+        self.assertAlmostEqual(usd, 18.0)
+
+    def test_invalid_override_rates_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ov = Path(d) / "price_overrides.json"
+            ov.write_text(json.dumps({
+                "gemini/neg": {"input": -1e-6, "output": 1e-6},
+                "gemini/bool": {"input": True, "output": 1e-6},
+                "gemini/str": {"input": "1e-6", "output": 1e-6},
+                "gemini/empty": {"provider": "google"},
+                "gemini/good": {"input": 1e-6, "output": 2e-6},
+            }), encoding="utf-8")
+            with mock.patch.object(cost, "PRICE_OVERRIDES_JSON", ov):
+                merged = cost._with_overrides({})
+        self.assertEqual(merged["_overrides"]["appliedKeys"], ["gemini/good"])
+        for bad in ("gemini/neg", "gemini/bool", "gemini/str", "gemini/empty"):
+            self.assertNotIn(bad, merged)
+
     def test_overrides_fill_missing_keys_only(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             ov = Path(d) / "price_overrides.json"
