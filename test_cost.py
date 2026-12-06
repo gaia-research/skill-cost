@@ -2348,3 +2348,15 @@ class FirstPartyPricingTests(unittest.TestCase):
         md = cost.render_run_markdown(fake_rep)
         self.assertIn(merged["_overrides"]["sha256"], md)
         self.assertIn("applied: gemini/gemini-4-neon", md)
+
+
+class ParseSinceTests(unittest.TestCase):
+    def test_parse_since_date_boundary_is_utc_midnight(self) -> None:
+        parsed = cost.parse_since("2024-02-29")
+        self.assertEqual(parsed.isoformat(), "2024-02-29T00:00:00+00:00")
+
+    def test_parse_since_invalid_values_fall_back_to_utc_minimum(self) -> None:
+        for value in ("2023-02-29", "not-a-date", None):
+            with self.subTest(value=value):
+                parsed = cost.parse_since(value)
+                self.assertEqual(parsed.isoformat(), "0001-01-01T00:00:00+00:00")
