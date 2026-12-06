@@ -29,6 +29,8 @@ jobs:
           python-version: "3.12"
 
       - name: Refresh prices.json from LiteLLM
+        # Guarded: exits 1 (before writing) on a >10x rate move or a missing
+        # canary-model rate, so 'Commit if changed' never runs on a bad catalog.
         run: python3 cost.py --refresh-prices
 
       - name: Smoke-test the parser
@@ -41,18 +43,6 @@ jobs:
           claude = [k for k in d if 'claude' in k.lower()]
           assert len(claude) > 50, f'claude coverage collapsed: {len(claude)}'
           print(f'ok: {len(d)} models, {len(claude)} claude entries')
-          "
-
-      - name: Reject implausible price moves (vs committed prices.json)
-        run: |
-          # Same check cost.py --refresh-prices applies before writing: fail before
-          # 'Commit if changed' on a >10x rate move or a missing canary-model rate.
-          git show HEAD:prices.json > "$RUNNER_TEMP/prices.prev.json"
-          python3 -c "
-          import json, os, cost
-          prev = json.load(open(os.environ['RUNNER_TEMP'] + '/prices.prev.json'))
-          cost.check_refresh_delta(json.load(open('prices.json')), prev)
-          print('ok: no implausible rate moves')
           "
 
       - name: Commit if changed

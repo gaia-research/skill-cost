@@ -86,7 +86,8 @@ python3 cost.py --session 019f4e66
 python3 cost.py --json
 
 # Prices
-python3 cost.py --refresh-prices    # force a refresh now
+python3 cost.py --refresh-prices    # force a refresh now (guarded: rejects >10x rate moves; a legitimate
+                                    # >10x upstream correction is rejected until the planned operator override lands)
 python3 cost.py --offline           # never fetch: bundled prices.json only (exit 1 if unusable)
 ```
 
