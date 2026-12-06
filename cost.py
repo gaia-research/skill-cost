@@ -46,6 +46,9 @@ except Exception:
 # =============================================================================
 
 PRICES_JSON = Path(__file__).with_name("prices.json")
+# First-party list prices missing from the LiteLLM catalog, with their source. Merged at load
+# time only for keys the catalog lacks, so a catalog entry always wins once it exists.
+PRICE_OVERRIDES_JSON = Path(__file__).with_name("price_overrides.json")
 LITELLM_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
     "model_prices_and_context_window.json"
@@ -77,6 +80,48 @@ OFFLINE_PRICES_MESSAGE = ("error: no usable bundled prices.json, and --offline n
 
 
 def load_prices(offline: bool = False, redact: bool = False) -> dict:
+    return _with_overrides(_load_catalog(offline, redact))
+
+
+def _valid_token_rates(entry: dict) -> bool:
+    """True when all present rate fields are finite, non-negative ints/floats."""
+    for field_name in ("input", "output", "cache_read", "cache_write", "cache_write_1h"):
+        rate = entry.get(field_name)
+        if rate is not None:
+            try:
+                if type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0:
+                    return False
+            except OverflowError:
+                return False
+    return True
+
+
+def _with_overrides(data: dict) -> dict:
+    """Add first-party prices from price_overrides.json for keys the catalog lacks."""
+    try:
+        raw = PRICE_OVERRIDES_JSON.read_bytes()
+        extra = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return data
+    if not isinstance(extra, dict):
+        return data
+    applied: list[str] = []
+    for key, entry in extra.items():
+        if key.startswith("_") or not isinstance(entry, dict) or key in data:
+            continue
+        if (entry.get("input") is None and entry.get("output") is None) or not _valid_token_rates(entry):
+            continue
+        data[key] = {k: entry.get(k) for k in ("input", "output", "cache_read", "cache_write", "cache_write_1h", "provider")}
+        applied.append(key)
+    data["_overrides"] = {
+        "file": PRICE_OVERRIDES_JSON.name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "appliedKeys": sorted(applied),
+    }
+    return data
+
+
+def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
     """Load bundled prices.json. Silently refresh from LiteLLM if stale.
 
     Refresh is skipped when:
@@ -154,12 +199,8 @@ def refresh_prices(write: bool = True, quiet: bool = False) -> dict:
             "cache_write_1h": m.get("cache_creation_input_token_cost_above_1hr"),
             "provider":   m.get("litellm_provider"),
         }
-        for field_name in ("input", "output", "cache_read", "cache_write", "cache_write_1h"):
-            rate = pruned[name][field_name]
-            if rate is not None and (
-                type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0
-            ):
-                raise ValueError("price catalog contains an invalid token rate")
+        if not _valid_token_rates(pruned[name]):
+            raise ValueError("price catalog contains an invalid token rate")
     if not pruned:
         raise ValueError("price catalog contains no priced models")
     # Embed source attribution so the data always travels with its provenance.
@@ -223,7 +264,22 @@ NORMALIZERS: list[Callable[[str], str]] = [
 # (`gemini-4-hydrogen-medium`). The effort is not a separate model in any price
 # catalog, so it is split off for pricing and kept in the display label
 # (`gemini-4-hydrogen [medium]`).
-AGY_EFFORTS = ("minimal", "low", "medium", "high")
+AGY_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+
+# Antigravity also appends a routing suffix that is not a separate price: Google's official
+# pricing page (aistudio.google.com/docs/pricing, checked 2026-11-26) lists one price per
+# Gemini 4 / 3.8 model with no prompt-length or "tiered" rates. Older Gemini families (e.g.
+# 2.5 Pro) have prompt-length tiers, so suffix stripping is scoped strictly to verified
+# Gemini 4 / 3.8 prefixes; any other model family stays unpriced.
+AGY_PRICE_SUFFIXES = (("-tiered", ("gemini-4-", "gemini-3.8-")),)
+
+# Bare model names (as pi records them, e.g. `gemini-4-hydrogen`) are tried under their
+# first-party provider key before the substring fallback, so a Gemini model is never priced
+# from a third-party reseller entry (e.g. a Databricks key whose cache rate is 20x Google's).
+FIRST_PARTY_PREFIXES = (("gemini-", "gemini/"), ("gpt-", "openai/"), ("o1", "openai/"),
+                        ("o3", "openai/"), ("o4", "openai/"), ("claude-", "anthropic/"),
+                        ("deepseek-", "deepseek/"), ("grok-", "xai/"), ("mistral-", "mistral/"))
+
 
 
 def split_effort(model: str) -> tuple[str, str | None]:
@@ -254,13 +310,20 @@ def price_for(model: str, prices: dict) -> dict | None:
             pass
     # 1. Exact match on any candidate
     for c in candidates:
-        if c in prices and c != "_meta":
+        if not c.startswith("_") and c in prices:
             return prices[c]
+    # 1b. Exact match under the model's first-party provider prefix for originally bare
+    # model names. When a first-party key exists (even with a null input rate), stop here
+    # rather than falling back to a third-party reseller substring match.
+    if "/" not in model:
+        fp = _first_party_entry(candidates, prices)
+        if fp is not None:
+            return fp if fp.get("input") is not None else None
     # 2. Longest-substring fallback across the catalog
     best = None
     ml = model.lower()
     for key, p in prices.items():
-        if key == "_meta":
+        if key.startswith("_") or not isinstance(p, dict):
             continue
         kl = key.lower()
         if kl in ml or ml in kl:
@@ -270,10 +333,29 @@ def price_for(model: str, prices: dict) -> dict | None:
     return best[1] if best else None
 
 
+def _first_party_entry(candidates: list, prices: dict) -> dict | None:
+    """Return the first matching `<first-party provider>/<name>` dict in candidate order."""
+    for c in candidates:
+        if not isinstance(c, str) or "/" in c:
+            continue
+        for start, prefix in FIRST_PARTY_PREFIXES:
+            if c.startswith(start):
+                p = prices.get(prefix + c)
+                if isinstance(p, dict):
+                    return p
+    return None
+
+
+def first_party_price(candidates: list, prices: dict) -> dict | None:
+    """Exact catalog key `<first-party provider>/<name>` for a bare name, or None."""
+    p = _first_party_entry(candidates, prices)
+    return p if (p is not None and p.get("input") is not None) else None
+
+
 def exact_price_for(model: str, prices: dict) -> dict | None:
     """Exact-key lookup only (after name normalization), with no substring fallback.
     Run reports use this so a model is never priced with a different model's rate."""
-    if not model or model == "_meta":
+    if not model or model.startswith("_"):
         return None
     candidates = [model, model.lower()]
     for fn in NORMALIZERS:
@@ -282,8 +364,10 @@ def exact_price_for(model: str, prices: dict) -> dict | None:
         except Exception:
             pass
     for c in candidates:
-        if c != "_meta" and isinstance(prices.get(c), dict):
+        if not c.startswith("_") and isinstance(prices.get(c), dict):
             return prices[c]
+    if "/" not in model:
+        return first_party_price(candidates, prices)
     return None
 
 
@@ -292,12 +376,20 @@ def agy_price_for(base: str, prices: dict) -> dict | None:
     the name as a literal catalog key, or the same name under Google's `gemini/` provider
     prefix, and nothing else. No shared name normalizers and no substring matching, so a
     model can never borrow another model's rate; anything else is unpriced, not guessed."""
-    if not base or base in ("<unknown>", "_meta"):
+    if not base or base == "<unknown>" or base.startswith("_"):
         return None
-    for key in (base, base.lower(), "gemini/" + base, "gemini/" + base.lower()):
-        p = prices.get(key)
-        if isinstance(p, dict) and p.get("input") is not None:
-            return p
+    names = [base]
+    base_l = base.lower()
+    for suffix, prefixes in AGY_PRICE_SUFFIXES:
+        if base_l.endswith(suffix) and len(base) > len(suffix) and base_l.startswith(prefixes):
+            names.append(base[: -len(suffix)])
+    for n in names:
+        for key in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower()):
+            if key.startswith("_"):
+                continue
+            p = prices.get(key)
+            if isinstance(p, dict):
+                return p if p.get("input") is not None else None
     return None
 
 
@@ -1954,6 +2046,7 @@ def build_run_report(main: LogRead, subs: list[LogRead], meta_only: list[str],
             "sourceUrl": meta.get("source_url", LITELLM_URL),
             "fetchedAt": meta.get("fetched_at"),
             "modelCount": meta.get("model_count"),
+            "overrides": prices.get("_overrides"),
         },
         "warnings": warnings,
     }
@@ -2073,8 +2166,14 @@ def render_run_markdown(rep: dict) -> str:
     out.append(f"> {rep['disclaimer']}")
     out.append("")
     p = rep["prices"]
+    ov = p.get("overrides")
+    if ov:
+        keys = ", ".join(txt(k) for k in ov.get("appliedKeys", [])) or "none"
+        ov_note = f", {txt(ov['file'])} sha256 `{txt(ov['sha256'])}` (applied: {keys})"
+    else:
+        ov_note = ""
     out.append(f"Prices: {p['modelCount']} models from {p['source']} (fetched {p['fetchedAt']}), "
-               f"prices.json sha256 `{p['sha256'][:12]}`. skill-cost {rep['tool']['version']}, "
+               f"prices.json sha256 `{p['sha256'][:12]}`{ov_note}. skill-cost {rep['tool']['version']}, "
                f"generated {rep['generatedAt']}.")
     return "\n".join(out) + "\n"
 
@@ -2416,6 +2515,7 @@ def main(argv: list[str]) -> int:
                 "source_url":   meta.get("source_url", LITELLM_URL),
                 "source_license": meta.get("source_license", "MIT"),
                 "fetched_at":   meta.get("fetched_at"),
+                "overrides":    prices.get("_overrides"),
             },
             "powered_by": "gaia",
             "attribution": "Prices from BerriAI/litellm (MIT). "
