@@ -385,13 +385,12 @@ def agy_price_for(base: str, prices: dict) -> dict | None:
         if base_l.endswith(suffix) and len(base) > len(suffix) and base_l.startswith(prefixes):
             names.append(base[: -len(suffix)])
     for n in names:
-        keys = [k for k in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower()) if not k.startswith("_")]
-        for key in keys:
+        for key in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower()):
+            if key.startswith("_"):
+                continue
             p = prices.get(key)
-            if isinstance(p, dict) and p.get("input") is not None:
-                return p
-        if any(isinstance(prices.get(key), dict) for key in keys):
-            return None
+            if isinstance(p, dict):
+                return p if p.get("input") is not None else None
     return None
 
 
