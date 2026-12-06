@@ -268,9 +268,10 @@ AGY_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 # Antigravity also appends a routing suffix that is not a separate price: Google's official
 # pricing page (aistudio.google.com/docs/pricing, checked 2026-11-26) lists one price per
-# Gemini 4 / 3.8 model with no prompt-length or "tiered" rates. Suffix stripping is scoped
-# strictly to verified Gemini prefixes; any other unknown or non-Gemini name stays unpriced.
-AGY_PRICE_SUFFIXES = (("-tiered", ("gemini-",)),)
+# Gemini 4 / 3.8 model with no prompt-length or "tiered" rates. Older Gemini families (e.g.
+# 2.5 Pro) have prompt-length tiers, so suffix stripping is scoped strictly to verified
+# Gemini 4 / 3.8 prefixes; any other model family stays unpriced.
+AGY_PRICE_SUFFIXES = (("-tiered", ("gemini-4-", "gemini-3.8-")),)
 
 # Bare model names (as pi records them, e.g. `gemini-4-hydrogen`) are tried under their
 # first-party provider key before the substring fallback, so a Gemini model is never priced
@@ -383,12 +384,14 @@ def agy_price_for(base: str, prices: dict) -> dict | None:
     for suffix, prefixes in AGY_PRICE_SUFFIXES:
         if base_l.endswith(suffix) and len(base) > len(suffix) and base_l.startswith(prefixes):
             names.append(base[: -len(suffix)])
-    for key in [k for n in names for k in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower())]:
-        if key.startswith("_"):
-            continue
-        p = prices.get(key)
-        if isinstance(p, dict) and p.get("input") is not None:
-            return p
+    for n in names:
+        keys = [k for k in (n, n.lower(), "gemini/" + n, "gemini/" + n.lower()) if not k.startswith("_")]
+        for key in keys:
+            p = prices.get(key)
+            if isinstance(p, dict) and p.get("input") is not None:
+                return p
+        if any(isinstance(prices.get(key), dict) for key in keys):
+            return None
     return None
 
 

@@ -1902,6 +1902,16 @@ class AgyHarnessTests(unittest.TestCase):
         self.assertFalse(s["by_model"]["claude-example-tiered"]["priced"])
         self.assertEqual(s["unpriced_models"], ["claude-example-tiered"])
         self.assertIsNone(cost.agy_price_for("fake-flash-tiered", {"fake-flash": {"input": 1e-6, "output": 1e-6}}))
+        # Unverified Gemini families with prompt-length tiers (e.g. 2.5 Pro) stay unpriced:
+        self.assertIsNone(cost.agy_price_for("gemini-2.5-pro-tiered", {"gemini/gemini-2.5-pro": {"input": 1.25e-6, "output": 1e-5}}))
+        # An existing exact `-tiered` catalog entry with null input blocks falling back to base:
+        self.assertIsNone(cost.agy_price_for(
+            "gemini-4-hydrogen-tiered",
+            {
+                "gemini/gemini-4-hydrogen-tiered": {"input": None, "output": 7.5e-6},
+                "gemini/gemini-4-hydrogen": {"input": 1.5e-6, "output": 7.5e-6},
+            },
+        ))
 
     def test_xhigh_is_an_effort_suffix(self) -> None:
         self.assertEqual(cost.split_effort("gemini-4-hydrogen-xhigh"), ("gemini-4-hydrogen", "xhigh"))
