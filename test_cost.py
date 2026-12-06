@@ -833,9 +833,11 @@ class RunReportTests(unittest.TestCase):
     def test_run_report_refresh_prices_prints_no_host_path(self) -> None:
         dest = self.home / "prices.json"
         fake = mock.MagicMock()
+        # The explicit refresh is guarded, so the fixture carries a model for each canary family.
+        rates = {"input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5}
         fake.__enter__.return_value.read.return_value = json.dumps(
-            {"claude-sonnet-5-5": {"input_cost_per_token": 2e-6,
-                                   "output_cost_per_token": 1e-5}}).encode("utf-8")
+            {name: dict(rates) for name in ("claude-sonnet-4-5", "gpt-4o", "gemini-2.5-pro")}
+        ).encode("utf-8")
         err = StringIO()
         with mock.patch.object(cost, "PRICES_JSON", dest), \
              mock.patch.object(cost.urllib.request, "urlopen", return_value=fake), \
