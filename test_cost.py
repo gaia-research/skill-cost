@@ -2250,6 +2250,13 @@ class FirstPartyPricingTests(unittest.TestCase):
             "gemini/gemini-4-hydrogen": {"input": None, "output": 7.5e-6},
         }
         self.assertIsNone(cost.price_for("gemini-4-hydrogen", prices))
+        # A higher-precedence null-input first-party key also stops falling back to a normalized variant:
+        competing = {
+            "gemini/gemini-4-hydrogen-v1:0": {"input": None, "output": 7.5e-6},
+            "gemini/gemini-4-hydrogen": {"input": 1.5e-6, "output": 7.5e-6},
+        }
+        self.assertIsNone(cost.price_for("gemini-4-hydrogen-v1:0", competing))
+        self.assertIsNone(cost.exact_price_for("gemini-4-hydrogen-v1:0", competing))
 
     def test_explicit_exact_key_beats_first_party_and_exact_lookup_finds_first_party(self) -> None:
         self.assertIs(
