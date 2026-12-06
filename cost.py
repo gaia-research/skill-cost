@@ -170,8 +170,58 @@ def _load_catalog(offline: bool = False, redact: bool = False) -> dict:
     return refresh_prices(write=False)
 
 
-def refresh_prices(write: bool = True, quiet: bool = False) -> dict:
-    """Fetch the latest LiteLLM catalog and (optionally) write prices.json."""
+# Refresh guard: one family per first-party vendor. A refresh is rejected unless at
+# least one model in each family has positive input AND output rates, so a catalog
+# that silently drops or nulls a flagship vendor's pricing never reaches prices.json.
+CANARY_FAMILIES = (
+    ("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"),
+    ("gpt-4o", "gpt-5", "gpt-4.1"),
+    ("gemini-2.5-pro", "gemini-2.5-flash"),
+)
+MAX_RATE_SHIFT = 10.0  # reject a >10x move of a model's input or output rate in one refresh
+
+
+def _positive_rate(entry, field_name: str) -> bool:
+    rate = entry.get(field_name) if isinstance(entry, dict) else None
+    return type(rate) in (int, float) and rate > 0
+
+
+def check_refresh_delta(new: dict, old: dict) -> None:
+    """Raise ValueError if `new` (a pruned catalog) looks like a corrupt refresh of `old`.
+
+    Rejects (a) a canary family with no model carrying positive input and output rates,
+    and (b) any model present in both whose input or output rate moved by more than
+    MAX_RATE_SHIFT in either direction, or went from a positive rate to missing/zero.
+    Models only in one side are ignored (ordinary catalog growth/retirement)."""
+    problems = []
+    for family in CANARY_FAMILIES:
+        if not any(_positive_rate(new.get(k), "input") and _positive_rate(new.get(k), "output")
+                   for k in family):
+            problems.append(f"canary family lacks input/output rates: {'/'.join(family)}")
+    for name, was in old.items():
+        now = new.get(name)
+        if name == "_meta" or not isinstance(was, dict) or not isinstance(now, dict):
+            continue
+        for field_name in ("input", "output"):
+            if not _positive_rate(was, field_name):
+                continue
+            if not _positive_rate(now, field_name):
+                problems.append(f"{name}.{field_name}: {was[field_name]} -> {now.get(field_name)}")
+                continue
+            ratio = now[field_name] / was[field_name]
+            if ratio > MAX_RATE_SHIFT or ratio < 1 / MAX_RATE_SHIFT:
+                problems.append(f"{name}.{field_name}: {was[field_name]} -> {now[field_name]} "
+                                f"({ratio:.3g}x)")
+    if problems:
+        shown = "; ".join(problems[:5]) + (f"; ... {len(problems) - 5} more" if len(problems) > 5 else "")
+        raise ValueError(f"price refresh rejected, prices.json left unchanged: {shown}")
+
+
+def refresh_prices(write: bool = True, quiet: bool = False, guard: bool = False) -> dict:
+    """Fetch the latest LiteLLM catalog and (optionally) write prices.json.
+
+    With guard=True the result is first checked against the existing prices.json by
+    check_refresh_delta, and rejected (nothing written) if it looks corrupt."""
     if not quiet:
         print(f"fetching prices from {LITELLM_URL} ...", file=sys.stderr)
     req = urllib.request.Request(LITELLM_URL, headers={"User-Agent": "skill-cost"})
@@ -214,6 +264,12 @@ def refresh_prices(write: bool = True, quiet: bool = False) -> dict:
         "note": "Pruned to input/output/cache_read/cache_write/cache_write_1h/provider. "
                 "Consumed by skill-cost (https://github.com/gaia-research/skill-cost).",
     }
+    if guard:
+        try:
+            previous = json.loads(PRICES_JSON.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = {}
+        check_refresh_delta(pruned, previous if isinstance(previous, dict) else {})
     if write:
         # Stage beside the cache so replacement is atomic on the same filesystem.
         # A failed download, serialization, write, or replace leaves the old cache.
@@ -2387,7 +2443,11 @@ def main(argv: list[str]) -> int:
         return run_report_entry(args)
 
     if args.refresh_prices:
-        refresh_prices(write=True)
+        try:
+            refresh_prices(write=True, guard=True)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         return 0
 
     try:

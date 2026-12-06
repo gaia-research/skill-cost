@@ -101,6 +101,12 @@ Refreshes reject empty catalogs and invalid token rates, then stage the new JSON
 beside the cache and atomically replace it. A failed fetch or write leaves the old
 price sheet intact; automatic refresh falls back to that cached copy.
 
+The daily repo refresh (`cost.py --refresh-prices`) is additionally guarded: it is
+rejected (exit 1, nothing written) if any model's input/output rate moves more than
+10x or a canary model family loses its rates. Known limit: a legitimate upstream
+correction larger than 10x is rejected too and needs a human; a guarded operator
+override is planned in a separate follow-up PR. The bot never bypasses the guard.
+
 No cron on your machine. No background daemon. No `pip install --upgrade`. Set `SKILL_COST_NO_AUTO_REFRESH=1` if you want to freeze the price sheet.
 
 ---

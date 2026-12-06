@@ -126,6 +126,75 @@ class PriceRefreshTests(unittest.TestCase):
                 cost.refresh_prices(quiet=True)
         self.assert_cache_preserved()
 
+    # --- refresh guard (check_refresh_delta / refresh_prices(guard=True)) ---
+
+    @staticmethod
+    def entry(inp, out):
+        return {"input_cost_per_token": inp, "output_cost_per_token": out}
+
+    def guard_catalog(self, **overrides):
+        base = {
+            "claude-sonnet-4-5": self.entry(3e-06, 1.5e-05),
+            "gpt-4o": self.entry(2.5e-06, 1e-05),
+            "gemini-2.5-pro": self.entry(1.25e-06, 1e-05),
+        }
+        base.update(overrides)
+        return base
+
+    def seed_cache(self, catalog):
+        with self.response(json.dumps(catalog)):
+            cost.refresh_prices(quiet=True)
+        self.old = self.path.read_bytes()
+
+    def test_guard_normal_refresh_passes_and_replaces_cache(self):
+        self.seed_cache(self.guard_catalog())
+        new = self.guard_catalog(**{"claude-sonnet-4-5": self.entry(3.3e-06, 1.5e-05),
+                                    "brand-new-model": self.entry(1e-06, 2e-06)})
+        with self.response(json.dumps(new)):
+            prices = cost.refresh_prices(quiet=True, guard=True)
+        self.assertEqual(prices["claude-sonnet-4-5"]["input"], 3.3e-06)
+        self.assertEqual(json.loads(self.path.read_text()), prices)
+
+    def test_guard_rejects_rate_moving_more_than_10x_and_preserves_cache(self):
+        self.seed_cache(self.guard_catalog())
+        for field_name, bad in (("input", 3e-03), ("output", 1.5e-08)):
+            inp, out = (bad, 1.5e-05) if field_name == "input" else (3e-06, bad)
+            new = self.guard_catalog(**{"claude-sonnet-4-5": self.entry(inp, out)})
+            with self.subTest(field=field_name), self.response(json.dumps(new)):
+                with self.assertRaisesRegex(ValueError, "claude-sonnet-4-5"):
+                    cost.refresh_prices(quiet=True, guard=True)
+                self.assert_cache_preserved()
+
+    def test_guard_rejects_missing_canary_rates_and_preserves_cache(self):
+        self.seed_cache(self.guard_catalog())
+        for broken in (self.entry(None, 1e-05), self.entry(1e-06, None), self.entry(0, 0)):
+            new = self.guard_catalog(**{"gpt-4o": broken})
+            with self.subTest(broken=broken), self.response(json.dumps(new)):
+                with self.assertRaises(ValueError):
+                    cost.refresh_prices(quiet=True, guard=True)
+                self.assert_cache_preserved()
+        no_gemini = self.guard_catalog()
+        del no_gemini["gemini-2.5-pro"]
+        with self.response(json.dumps(no_gemini)):
+            with self.assertRaisesRegex(ValueError, "gemini"):
+                cost.refresh_prices(quiet=True, guard=True)
+            self.assert_cache_preserved()
+
+    def test_unguarded_refresh_keeps_existing_behavior(self):
+        self.seed_cache(self.guard_catalog())
+        with self.response(json.dumps({"test-model": self.entry(1e-06, 2e-06)})):
+            prices = cost.refresh_prices(quiet=True)
+        self.assertIn("test-model", prices)
+
+    def test_cli_refresh_prices_exits_nonzero_on_rejection(self):
+        self.seed_cache(self.guard_catalog())
+        new = self.guard_catalog(**{"gpt-4o": self.entry(2.5e-03, 1e-05)})
+        with self.response(json.dumps(new)), \
+             mock.patch("sys.stderr", new_callable=StringIO) as err:
+            self.assertEqual(cost.main(["--refresh-prices"]), 1)
+        self.assertIn("price refresh rejected", err.getvalue())
+        self.assert_cache_preserved()
+
 
 if __name__ == "__main__":
     unittest.main()

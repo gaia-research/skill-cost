@@ -29,6 +29,8 @@ jobs:
           python-version: "3.12"
 
       - name: Refresh prices.json from LiteLLM
+        # Guarded: exits 1 (before writing) on a >10x rate move or a missing
+        # canary-model rate, so 'Commit if changed' never runs on a bad catalog.
         run: python3 cost.py --refresh-prices
 
       - name: Smoke-test the parser
