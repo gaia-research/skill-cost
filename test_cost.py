@@ -2226,6 +2226,13 @@ class FirstPartyPricingTests(unittest.TestCase):
     def test_substring_fallback_still_applies_without_a_first_party_key(self) -> None:
         self.assertIs(cost.price_for("some-model-x", self.PRICES), self.PRICES["only-reseller/some-model-x"])
 
+    def test_null_input_first_party_key_blocks_reseller_substring_fallback(self) -> None:
+        prices = {
+            "databricks/databricks-gemini-4-hydrogen": {"input": 1.5e-6, "output": 7.5e-6, "cache_read": 1.5e-6},
+            "gemini/gemini-4-hydrogen": {"input": None, "output": 7.5e-6},
+        }
+        self.assertIsNone(cost.price_for("gemini-4-hydrogen", prices))
+
     def test_overrides_fill_missing_keys_only(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             ov = Path(d) / "price_overrides.json"

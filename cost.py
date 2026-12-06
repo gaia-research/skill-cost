@@ -300,10 +300,14 @@ def price_for(model: str, prices: dict) -> dict | None:
     for c in candidates:
         if not c.startswith("_") and c in prices:
             return prices[c]
-    # 1b. Exact match under the model's first-party provider prefix
+    # 1b. Exact match under the model's first-party provider prefix. When a
+    # first-party key exists (even with a null input rate), stop here rather than
+    # falling back to a third-party reseller substring match.
     fp = first_party_price(candidates, prices)
     if fp is not None:
         return fp
+    if _first_party_entry(candidates, prices) is not None:
+        return None
     # 2. Longest-substring fallback across the catalog
     best = None
     ml = model.lower()
@@ -318,17 +322,22 @@ def price_for(model: str, prices: dict) -> dict | None:
     return best[1] if best else None
 
 
-def first_party_price(candidates: list, prices: dict) -> dict | None:
-    """Exact catalog key `<first-party provider>/<name>` for a bare name, or None."""
+def _first_party_entry(candidates: list, prices: dict, *, require_input: bool = False) -> dict | None:
+    """Return the first matching `<first-party provider>/<name>` dict (optionally requiring non-null input)."""
     for c in candidates:
         if not isinstance(c, str) or "/" in c:
             continue
         for start, prefix in FIRST_PARTY_PREFIXES:
             if c.startswith(start):
                 p = prices.get(prefix + c)
-                if isinstance(p, dict) and p.get("input") is not None:
+                if isinstance(p, dict) and (not require_input or p.get("input") is not None):
                     return p
     return None
+
+
+def first_party_price(candidates: list, prices: dict) -> dict | None:
+    """Exact catalog key `<first-party provider>/<name>` for a bare name, or None."""
+    return _first_party_entry(candidates, prices, require_input=True)
 
 
 def exact_price_for(model: str, prices: dict) -> dict | None:
