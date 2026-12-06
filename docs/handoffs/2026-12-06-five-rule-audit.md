@@ -29,6 +29,7 @@ Umbrella: gaia-research/gaia-skill-tree#2668. Audit issue: gaia-research/skill-c
 - Canary names are model ids that may be retired from the catalog; the families list several alternatives, but a future vendor rename would block refreshes until `CANARY_FAMILIES` is updated (fail-closed, visible in the workflow).
 - The guard compares only input/output rates, not cache rates, and does not catch a coordinated change below 10x.
 - The runtime auto-refresh path is deliberately unguarded.
+- If `prices.json` is unreadable, the guard falls back to an empty old catalog, so only the canary check applies and the >10x check is skipped. Acceptable because CI always has the checked-out file.
 - A legitimate upstream correction larger than 10x is rejected (fail-closed). Reviewer replay of the last 38 committed bot refreshes: 1 would have been rejected (7872f89d, 2026-11-07, jais models fixed ~1000x by LiteLLM). Until the follow-up override PR lands, a human must land such a correction via a reviewed PR. The bot never bypasses the guard.
 
 ## Owner decisions
@@ -40,5 +41,10 @@ Umbrella: gaia-research/gaia-skill-tree#2668. Audit issue: gaia-research/skill-c
 - Nit (a): verified the earlier `--refresh-prices` step runs the same guard against the checked-out (== HEAD) prices.json, so the extra workflow step was redundant; removed it. Commit/push logic untouched.
 - Nit (b): documented the >10x correction limit (above, README, SKILL.md). The guarded operator override is planned as a separate follow-up PR and is NOT implemented here.
 - Nit (c): `test (3.8)` fails because ubuntu-latest (26.04) has no Python 3.8; runner-image issue, CI intentionally not changed here.
+
+## Reviewer nits (round 3)
+- Fact: the scheduled price refresh on main has been failing since about 2026-11-19/23 because the main ruleset rejects the bot's direct push (GH013), so routine daily price commits are not landing today. Evidence: failing scheduled workflow runs on main with the GH013 push rejection in the log.
+- Per the founder ruling, routine updates stay autonomous without PRs. That requires an owner settings decision (e.g. a ruleset bypass for the refresh bot). It is not done by this PR.
+- `test (3.8)` red means the runner image lacks Python 3.8 (see nit (c) above), not a code failure.
 
 Independent review: reviewed at cd5f07a (non-blocking nits only); re-review of the nit-fix HEAD pending.
