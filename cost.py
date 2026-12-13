@@ -635,6 +635,10 @@ class SessionAgg:
     # Antigravity: step_index -> (model, input, output, cache_read), so a step that is
     # written twice replaces its first entry instead of being billed twice.
     agy_steps: dict = field(default_factory=dict)
+    # Codex: model from the latest turn_context, and the last running token total
+    # (input, cached, output) so repeated token_count events are not billed twice.
+    codex_model: str = ""
+    codex_total: tuple | None = None
 
     # Antigravity: display label -> base model used for pricing. The base is recorded by the
     # parser, never recovered by parsing the label, so a model whose literal name looks like
@@ -834,26 +838,68 @@ def parse_claude_code(line: str, agg: SessionAgg) -> None:
 
 
 def parse_codex(line: str, agg: SessionAgg) -> None:
-    """OpenAI Codex CLI — JSONL with `type=turn` entries carrying `usage`."""
+    """OpenAI Codex CLI rollout JSONL.
+
+    Current format: `session_meta` (id, cwd), `turn_context` (model), and
+    `event_msg` with payload.type `token_count` whose `info.total_token_usage` is a
+    running total. The same total is repeated by several events, so only the growth
+    since the previous total is billed. `input_tokens` includes the cached tokens
+    (`cached_input_tokens`), which are billed at the cache rate instead, and
+    `output_tokens` already includes reasoning tokens.
+    Older flat lines carrying a top-level `usage` object are still read."""
     try:
         d = json.loads(line)
     except Exception:
         return
+    if not isinstance(d, dict):
+        return
     _ts_update(agg, d.get("timestamp", "") or d.get("time", ""))
+    payload = d.get("payload") if isinstance(d.get("payload"), dict) else {}
     if not agg.session_id:
-        agg.session_id = d.get("session_id", "") or d.get("id", "")
+        agg.session_id = payload.get("id", "") or d.get("session_id", "") or d.get("id", "")
     if not agg.cwd:
-        agg.cwd = d.get("cwd", "")
+        agg.cwd = payload.get("cwd", "") or d.get("cwd", "")
+    t = d.get("type")
+    if t in ("turn_context", "session_meta") and payload.get("model"):
+        agg.codex_model = payload["model"]
+        return
+    if t == "event_msg" and payload.get("type") == "token_count":
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            return
+        tot = info.get("total_token_usage")
+        if isinstance(tot, dict):
+            cur = (_int(tot.get("input_tokens")), _int(tot.get("cached_input_tokens")),
+                   _int(tot.get("output_tokens")))
+            prev = agg.codex_total or (0, 0, 0)
+            if any(c < p for c, p in zip(cur, prev)):
+                prev = (0, 0, 0)        # counter reset: treat as a fresh total
+            agg.codex_total = cur
+            inp, cached, out = (c - p for c, p in zip(cur, prev))
+        else:
+            last = info.get("last_token_usage")
+            if not isinstance(last, dict):
+                return
+            inp, cached, out = (_int(last.get("input_tokens")),
+                                _int(last.get("cached_input_tokens")),
+                                _int(last.get("output_tokens")))
+        b = agg.bucket(agg.codex_model or "<unknown>")
+        b.input      += max(inp - cached, 0)
+        b.cache_read += cached
+        b.output     += out
+        return
     u = d.get("usage") or (d.get("response") or {}).get("usage")
-    if not u:
+    if not isinstance(u, dict):
         return
     model = d.get("model") or (d.get("response") or {}).get("model") or "<unknown>"
     b = agg.bucket(model)
-    b.input       += _int(u.get("input_tokens",  u.get("prompt_tokens")))
-    b.output      += _int(u.get("output_tokens", u.get("completion_tokens")))
-    # OpenAI cached prompt tokens (Sept-2024+): usage.prompt_tokens_details.cached_tokens
+    inp = _int(u.get("input_tokens", u.get("prompt_tokens")))
+    # OpenAI cached prompt tokens are a subset of the prompt tokens.
     det = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
-    b.cache_read  += _int(det.get("cached_tokens"))
+    cached = _int(det.get("cached_tokens"))
+    b.input      += max(inp - cached, 0)
+    b.output     += _int(u.get("output_tokens", u.get("completion_tokens")))
+    b.cache_read += cached
 
 
 def parse_opencode(line: str, agg: SessionAgg) -> None:
