@@ -2360,3 +2360,33 @@ class ParseSinceTests(unittest.TestCase):
             with self.subTest(value=value):
                 parsed = cost.parse_since(value)
                 self.assertEqual(parsed.isoformat(), "0001-01-01T00:00:00+00:00")
+
+
+class CodexParserTests(unittest.TestCase):
+    def _run(self, lines):
+        agg = cost.SessionAgg(harness="codex", path="x")
+        for l in lines:
+            cost.parse_codex(json.dumps(l), agg)
+        return agg
+
+    def test_rollout_format_dedupes_totals_and_splits_cache(self):
+        def tc(i, c, o):
+            return {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": i, "cached_input_tokens": c,
+                                      "output_tokens": o}}}}
+        agg = self._run([
+            {"type": "session_meta", "payload": {"id": "s1", "cwd": "/w"}},
+            {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+            tc(1000, 800, 50), tc(1000, 800, 50), tc(1500, 1200, 90),
+        ])
+        b = agg.by_model["gpt-6.3-astra"]
+        self.assertEqual((b.input, b.cache_read, b.output), (300, 1200, 90))
+        self.assertEqual(agg.session_id, "s1")
+
+    def test_legacy_flat_usage_cached_not_double_counted(self):
+        agg = self._run([{"model": "gpt-5", "usage": {
+            "input_tokens": 100, "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 60}}}])
+        b = agg.by_model["gpt-5"]
+        self.assertEqual((b.input, b.cache_read), (40, 60))
