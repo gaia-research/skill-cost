@@ -86,8 +86,8 @@ python3 cost.py --session 019f4e66
 python3 cost.py --json
 
 # Prices
-python3 cost.py --refresh-prices    # force a refresh now (guarded: rejects >10x rate moves; a legitimate
-                                    # >10x upstream correction is rejected until the planned operator override lands)
+python3 cost.py --refresh-prices    # force a refresh now (guarded: rejects >10x rate moves and lost canary rates)
+python3 cost.py --refresh-prices --accept-price-changes   # operator override: accept a real >10x upstream move
 python3 cost.py --offline           # never fetch: bundled prices.json only (exit 1 if unusable)
 ```
 
@@ -95,6 +95,14 @@ Environment:
 
 - `SKILL_COST_MAX_AGE_DAYS=N` — refresh threshold (default 7)
 - `SKILL_COST_NO_AUTO_REFRESH=1` — disable auto-refresh entirely
+
+The silent 7-day auto-refresh runs the same guard as `--refresh-prices`. A rejected refresh is
+never written: the last usable `prices.json` stays in use, one stderr line says the prices were
+not refreshed, why, and the age of the catalog in use (from `_meta.fetched_at`), and `--json`
+output carries it as `prices.refresh_rejected` (`--run-report` as `prices.refreshRejected`;
+`null` when nothing was rejected). `--accept-price-changes` waives only the >10x rate-shift
+check, is valid only with an explicit `--refresh-prices`, and is never honoured by the silent
+refresh. It has no environment-variable form, and the scheduled workflow must not pass it.
 
 ## Pricing model
 
