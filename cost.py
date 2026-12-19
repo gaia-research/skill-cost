@@ -1753,10 +1753,8 @@ def _read_meta_agent_type(path: Path) -> tuple[str, str]:
 def _report_path(log: LogRead, main: LogRead) -> str:
     """Transcript path as written to a report. It never includes the encoded project
     directory, because that directory name spells out the absolute cwd. Main session:
-    `<session>.jsonl`. Subagent: `<session>/subagents/<file>`."""
-    if log.kind == "main":
-        return log.path.name
-    return f"{main.path.stem}/subagents/{log.path.name}"
+    `<session>.jsonl`. Subagents keep their path under `<session>/subagents/`."""
+    return log.path.relative_to(main.path.parent).as_posix()
 
 
 def _cwd_identity(cwd: str) -> tuple[str, str | None]:
@@ -2441,11 +2439,15 @@ def run_report_cmd(args: argparse.Namespace, prices: dict) -> int:
         print(f"error: cannot read main session transcript: {main.error}", file=sys.stderr)
         return 1
 
-    sub_dir = main_path.with_suffix("") / "subagents"
+    sub_root = main_path.with_suffix("") / "subagents"
     subs: list[LogRead] = []
     meta_only: list[str] = []
     meta_errors: list[str] = []
-    if sub_dir.is_dir():
+    # Workflow agents live one directory per run. Match sidecars locally,
+    # then deduplicate calls across all transcripts in build_run_report.
+    for sub_dir in [sub_root, *sorted(sub_root.glob("workflows/wf_*"))]:
+        if not sub_dir.is_dir():
+            continue
         sub_ids = set()
         for path in sorted(sub_dir.glob("agent-*.jsonl")):
             agent_id = path.stem[len("agent-"):]

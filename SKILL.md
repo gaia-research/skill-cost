@@ -375,8 +375,9 @@ Rules run in this order. The first match wins.
 - **Provenance and privacy.** The report contains no absolute paths, so it is safe to
   paste. `session.cwd` is the directory's basename. `session.cwdSha256` is the first 8
   hex characters of the sha256 of the full cwd, so two reports from one directory can
-  be correlated. `logPath` and `files[].path` are `<session>.jsonl` or
-  `<session>/subagents/<file>`, relative to the projects root and without the encoded
+  be correlated. `logPath` and `files[].path` are `<session>.jsonl`,
+  `<session>/subagents/<file>` or `<session>/subagents/workflows/wf_<runId>/<file>`
+  for Workflow agents. These paths omit the encoded
   project directory (that directory name spells out the cwd). Each file entry has its
   sha256, size, mtime, usage-record count and malformed count. The run also records
   the `prices.json` sha256, source URL and fetch time, the tool version, the generation
