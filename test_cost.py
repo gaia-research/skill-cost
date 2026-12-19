@@ -431,6 +431,39 @@ class RunReportTests(unittest.TestCase):
         code, _, _ = self._run("--json", "--role-map", str(mapping), "--strict")
         self.assertEqual(code, 3)
 
+    def test_workflow_transcripts_share_dedupe_but_keep_their_own_metadata(self) -> None:
+        self._standard_fixture()
+        workflow = self.sub_dir / "workflows" / "wf_x"
+        workflow.mkdir(parents=True)
+        self._write(workflow / "agent-a1.jsonl", [
+            self._rec("msg_shared", "req_shared", "claude-haiku-5-5", sidechain=True),
+            self._rec("msg_w", "req_w", "claude-haiku-5-5", sidechain=True),
+        ])
+        (workflow / "agent-a1.meta.json").write_text(
+            json.dumps({"agentType": "worker", "description": "private task"}), encoding="utf-8")
+
+        code, rep, output = self._run("--json")
+        self.assertEqual(code, 0)
+        self.assertTrue(rep["complete"])
+        self.assertEqual(rep["measuredTokens"]["input"], 6 * 10)
+        self.assertEqual(rep["dedupe"]["duplicatesIgnored"], 3)
+        files = {f["path"]: f for f in rep["files"]}
+        entry = files[f"{self.SID}/subagents/workflows/wf_x/agent-a1.jsonl"]
+        self.assertEqual(entry["agentType"], "worker")
+        self.assertNotIn("private task", output)
+        self.assertNotIn(str(self.home), output)
+
+    def test_workflow_sidecar_needs_a_transcript_in_the_same_directory(self) -> None:
+        self._standard_fixture()
+        workflow = self.sub_dir / "workflows" / "wf_y"
+        workflow.mkdir(parents=True)
+        (workflow / f"agent-{self.AID}.meta.json").write_text("{}", encoding="utf-8")
+
+        code, rep, _ = self._run("--json", "--strict")
+        self.assertEqual(code, 3)
+        self.assertFalse(rep["complete"])
+        self.assertTrue(any(i["id"] == self.AID for i in rep["inaccessible"]))
+
     def test_meta_without_transcript_is_inaccessible(self) -> None:
         self._standard_fixture()
         (self.sub_dir / "agent-ccccdddd00000001.meta.json").write_text(
